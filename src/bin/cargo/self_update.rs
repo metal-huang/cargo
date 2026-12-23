@@ -361,19 +361,50 @@ fn extract(archive: &Path, into: &Path) -> CargoResult<()> {
 }
 
 #[cfg(windows)]
+fn system_tar(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(root) = system_root.filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("tar")
+}
+
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)] // Runs without a `GlobalContext`.
 fn extract(archive: &Path, into: &Path) -> CargoResult<()> {
-    // Windows 10 and later ship bsdtar, which reads zip files.
-    let status = no_window(&mut Command::new("tar"))
+    extract_with_tar(archive, into, &system_tar(env::var_os("SystemRoot")))
+}
+
+#[cfg(windows)]
+fn extract_with_tar(archive: &Path, into: &Path, tar_exe: &Path) -> CargoResult<()> {
+    // Windows 10 and later ship bsdtar in System32, which reads zip files. GNU
+    // tar from Git/MSYS2 on PATH cannot read zip and treats drive letters (`D:`)
+    // as remote hosts, so resolve System32 first and pass a relative name.
+    let work = archive
+        .parent()
+        .context("archive has no parent directory")?;
+    let name = archive.file_name().context("archive has no file name")?;
+    let output = no_window(&mut Command::new(tar_exe))
+        .current_dir(work)
         .arg("-xf")
-        .arg(archive)
+        .arg(name)
         .arg("-C")
         .arg(into)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        bail!("tar could not extract {}", archive.display());
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("running {}", tar_exe.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        bail!(
+            "tar could not extract {} ({status}): {detail}",
+            archive.display(),
+            status = output.status,
+        );
     }
     Ok(())
 }
@@ -441,5 +472,84 @@ mod tests {
             Some("b".repeat(64).as_str())
         );
         assert_eq!(expected_checksum(&sums, "cargo-1-z.zip"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tar_prefers_system32_over_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_root = tmp.path().join("fake_windows");
+        let sys32 = fake_root.join("System32");
+        fs::create_dir_all(&sys32).unwrap();
+        fs::write(sys32.join("tar.exe"), b"fake").unwrap();
+
+        let resolved = system_tar(Some(fake_root.clone().into_os_string()));
+        assert_eq!(resolved, sys32.join("tar.exe"));
+        assert!(resolved.is_absolute());
+
+        // Missing or empty SystemRoot falls back to PATH lookup.
+        let missing = tmp.path().join("missing_root");
+        assert_eq!(
+            system_tar(Some(missing.into_os_string())),
+            PathBuf::from("tar")
+        );
+        assert_eq!(system_tar(None), PathBuf::from("tar"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_extract_surfaces_tar_stderr() {
+        let tar_exe = system_tar(env::var_os("SystemRoot"));
+        if tar_exe == PathBuf::from("tar") {
+            return; // No System32 bsdtar on this host.
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // Point at a corrupt archive so the real System32 bsdtar fails and writes stderr.
+        let bad_zip = tmp.path().join("corrupt.zip");
+        fs::write(&bad_zip, b"not a zip archive").unwrap();
+        let into = tmp.path().join("out");
+        fs::create_dir(&into).unwrap();
+
+        let err = extract_with_tar(&bad_zip, &into, &tar_exe).unwrap_err();
+        let msg = format!("{err:#}");
+        let prefix = format!("tar could not extract {} (", bad_zip.display());
+        assert!(msg.starts_with(&prefix), "unexpected error prefix: {msg}");
+        // Everything after "): " is the captured stderr from bsdtar and must be non-empty.
+        let (_, detail) = msg.split_once("): ").expect("missing stderr separator");
+        assert!(!detail.trim().is_empty(), "stderr detail was empty: {msg}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_extract_relative_name_never_misparsed_as_host() {
+        let tar_exe = system_tar(env::var_os("SystemRoot"));
+        if tar_exe == PathBuf::from("tar") {
+            return;
+        }
+        // Ensure extract_with_tar works with a drive-letter archive path (current_dir + file name).
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("archive.zip");
+        let payload = tmp.path().join("hello.txt");
+        fs::write(&payload, b"hello").unwrap();
+        let ps_status = no_window(&mut Command::new("powershell.exe"))
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    payload.display(),
+                    zip_path.display()
+                ),
+            ])
+            .status()
+            .expect("run powershell Compress-Archive");
+        assert!(ps_status.success());
+
+        let into = tmp.path().join("extracted");
+        fs::create_dir(&into).unwrap();
+        extract_with_tar(&zip_path, &into, &tar_exe).unwrap();
+        assert_eq!(fs::read(into.join("hello.txt")).unwrap(), b"hello");
     }
 }
