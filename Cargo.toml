@@ -290,7 +290,7 @@ build-rs.workspace = true
 
 [[bin]]
 name = "cargo"
-test = false
+test = true
 doc = false
 
 [features]
