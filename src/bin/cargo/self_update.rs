@@ -17,6 +17,7 @@
 
 use std::env;
 use std::fs;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -31,8 +32,78 @@ const SITE: &str = "https://huacnlee.github.io/cargo";
 const CHILD_ENV: &str = "__CARGO_FORK_SELF_UPDATE";
 const STAMP_FILE: &str = ".fork-update";
 const LOG_FILE: &str = ".fork-update.log";
+const LOCK_FILE: &str = ".cargo-update.lock";
+/// A lock older than this is assumed to belong to an updater that crashed.
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASE: Option<&str> = option_env!("CARGO_FORK_RELEASE");
+
+/// Cross-process mutual exclusion for `update()` in one `CARGO_HOME`.
+struct UpdateLock {
+    path: PathBuf,
+}
+
+impl UpdateLock {
+    fn acquire(home: &Path) -> CargoResult<Option<Self>> {
+        Self::acquire_with_stale_after(home, LOCK_STALE_AFTER)
+    }
+
+    fn acquire_with_stale_after(home: &Path, stale_after: Duration) -> CargoResult<Option<Self>> {
+        let path = home.join(LOCK_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(Some(Self { path })),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                    .map_or(true, |age| age > stale_after);
+                if stale && fs::remove_file(&path).is_ok() {
+                    if OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .is_ok()
+                    {
+                        return Ok(Some(Self { path }));
+                    }
+                }
+                // Another updater is already running; skip this round quietly.
+                Ok(None)
+            }
+            Err(e) => Err(e).context("creating update lock file"),
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Removes a staged binary on drop unless it has been renamed into place.
+struct StagedFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Runs the update when this process is the detached child. Returns whether
 /// it was, in which case the caller exits.
@@ -46,6 +117,8 @@ pub fn run_if_child() -> bool {
         Err(e) => format!("failed: {e:#}"),
     };
     write_log(&home, &message);
+    // Background attempts count as today's check too (matches `run_now`).
+    let _ = fs::write(home.join(STAMP_FILE), "");
     true
 }
 
@@ -205,6 +278,9 @@ fn no_window(cmd: &mut Command) -> &mut Command {
 
 fn update(home: &Path) -> CargoResult<Outcome> {
     let current = RELEASE.context("not a release build")?;
+    let Some(_lock) = UpdateLock::acquire(home)? else {
+        return Ok(Outcome::UpToDate(current.to_string()));
+    };
     let bin = home.join("bin");
     let target = bin.join(format!("cargo{}", env::consts::EXE_SUFFIX));
     // Left by the previous update on Windows, where the running binary
@@ -381,12 +457,13 @@ fn extract(archive: &Path, into: &Path) -> CargoResult<()> {
 /// Renames `new` over `target`. Running cargo processes keep the old file.
 fn install(new: &Path, target: &Path) -> CargoResult<()> {
     let dir = target.parent().context("no install directory")?;
-    let staged = dir.join(format!(".cargo-staged-{}", std::process::id()));
-    fs::copy(new, &staged)?;
+    let staged_path = dir.join(format!(".cargo-staged-{}", std::process::id()));
+    let mut staged = StagedFile::new(staged_path.clone());
+    fs::copy(new, &staged_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(windows)]
     {
@@ -397,10 +474,8 @@ fn install(new: &Path, target: &Path) -> CargoResult<()> {
             fs::rename(target, &old)?;
         }
     }
-    if let Err(e) = fs::rename(&staged, target) {
-        let _ = fs::remove_file(&staged);
-        return Err(e.into());
-    }
+    fs::rename(&staged_path, target)?;
+    staged.disarm();
     Ok(())
 }
 
@@ -441,5 +516,57 @@ mod tests {
             Some("b".repeat(64).as_str())
         );
         assert_eq!(expected_checksum(&sums, "cargo-1-z.zip"), None);
+    }
+
+    #[test]
+    fn update_lock_blocks_concurrent_callers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = UpdateLock::acquire(tmp.path()).unwrap();
+        assert!(first.is_some());
+
+        // While held, a second acquire returns None without error.
+        let second = UpdateLock::acquire(tmp.path()).unwrap();
+        assert!(second.is_none());
+
+        // Dropping the first releases the lock for the next caller.
+        drop(first);
+        let third = UpdateLock::acquire(tmp.path()).unwrap();
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn update_lock_recovers_stale_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join(LOCK_FILE);
+        fs::write(&lock_path, b"").unwrap();
+        // A zero-duration stale threshold treats an existing lock as abandoned.
+        let guard = UpdateLock::acquire_with_stale_after(tmp.path(), Duration::ZERO).unwrap();
+        assert!(guard.is_some());
+        drop(guard);
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn staged_file_removed_on_drop_when_armed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged_path = tmp
+            .path()
+            .join(format!(".cargo-staged-{}", std::process::id()));
+        fs::write(&staged_path, b"partial").unwrap();
+        {
+            let _guard = StagedFile::new(staged_path.clone());
+            assert!(staged_path.exists());
+        }
+        assert!(
+            !staged_path.exists(),
+            "armed staged file must be removed on drop"
+        );
+
+        // Once disarmed (renamed into place), drop must not remove the target.
+        fs::write(&staged_path, b"installed").unwrap();
+        let mut guard = StagedFile::new(staged_path.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(staged_path.exists(), "disarmed staged file must be kept");
     }
 }
