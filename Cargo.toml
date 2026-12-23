@@ -151,7 +151,6 @@ print_stdout = "warn"
 self_named_module_files = "warn"
 
 [package]
-autotests = false
 name = "cargo"
 version = "0.103.0"
 edition.workspace = true
@@ -291,7 +290,7 @@ build-rs.workspace = true
 
 [[bin]]
 name = "cargo"
-test = true
+test = false
 doc = false
 
 [features]
